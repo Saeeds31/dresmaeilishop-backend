@@ -23,7 +23,7 @@ class TorobProductService
     // ====================================================================
     public function fetchByPageUrls(Channel $channel, array $pageUrls): array
     {
-        // page_url ها مثل: https://api.mahseti.shop/product/34/
+        // page_url ها مثل: https://api.dresmaeilishop.ir/product/34/
         // از انتهای URL، product_id رو استخراج می‌کنیم
         $productIds = collect($pageUrls)
             ->map(fn($url) => $this->extractProductIdFromUrl($url))
@@ -312,7 +312,7 @@ class TorobProductService
 
     protected function extractProductIdFromUrl(string $url): ?int
     {
-        // https://api.mahseti.shop/product/34/  →  34
+        // https://api.dresmaeilishop.ir/product/34/  →  34
         if (preg_match('#/product/(\d+)#', $url, $m)) {
             return (int) $m[1];
         }
@@ -333,7 +333,7 @@ class TorobProductService
     protected function buildProductUrl(Product $product, ProductVariant $variant): string
     {
         // آدرس صفحه محصول تو فرانت
-        $base = rtrim(config('app.front_url', 'https://mahseti.shop'), '/');
+        $base = rtrim(config('app.front_url', 'https://dresmaeilishop.ir'), '/');
 
         // ⚠️ نکته: variant تو URL نیست، فقط product.id
         return "{$base}/product/{$product->id}";
