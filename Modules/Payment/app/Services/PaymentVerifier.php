@@ -53,6 +53,32 @@ class PaymentVerifier
                 }
             }
         }
+        if (!$authority && $gateway === 'digipay') {
+
+            $providerId = $callback['providerId'] ?? null;
+
+            if ($providerId && ctype_digit((string) $providerId)) {
+
+                $transaction = GatewayTransaction::where('id', (int) $providerId)
+                    ->where('gateway', 'digipay')
+                    ->first();
+
+                if ($transaction) {
+
+                    $driver = $this->gatewayManager->driver($gateway);
+
+                    return [
+                        'transaction' => $transaction,
+                        'verify' => $driver->verify($transaction, $callback),
+                    ];
+                }
+            }
+
+            Log::channel('payment')->error('DigiPay transaction not found', [
+                'providerId' => $providerId,
+                'gateway' => $gateway,
+            ]);
+        }
         if (!$authority) {
             Log::channel('payment')->error('Authority not found in callback', [
                 'gateway' => $gateway,
