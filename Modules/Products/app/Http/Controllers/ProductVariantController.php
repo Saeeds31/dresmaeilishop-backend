@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Modules\Notifications\Services\NotificationService;
+use Modules\Pos\Models\PosOrderItem;
 use Modules\Orders\Models\OrderItem;
 use Modules\Products\Http\Requests\ProductVariantStoreRequest;
 use Modules\Products\Http\Requests\ProductVariantUpdateRequest;
@@ -119,7 +120,8 @@ class ProductVariantController extends Controller
         if ($variant->product_id !== $product->id) {
             return response()->json(['error' => 'تنوع به این محصول متعلق نیست'], 403);
         }
-        $order = OrderItem::where('product_variant_id', $variant->id)->exists();
+        $order = OrderItem::where('product_variant_id', $variant->id)->exists()
+            ||  PosOrderItem::where('product_variant_id', $variant->id)->exists();
         if ($order) {
             return response()->json([
                 'message' => 'برای این تنوع یک سفارش ثبت شده و قابل حذف نیست',
@@ -299,7 +301,8 @@ class ProductVariantController extends Controller
      */
     protected function safeDeleteVariant(ProductVariant $variant): void
     {
-        $usageCount = OrderItem::where('product_variant_id', $variant->id)->count();
+        $usageCount = OrderItem::where('product_variant_id', $variant->id)->count()
+            + PosOrderItem::where('product_variant_id', $variant->id)->count();
 
         if ($usageCount > 0) {
             throw new \Exception(

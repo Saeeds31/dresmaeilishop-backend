@@ -18,6 +18,7 @@ use Modules\Notifications\Services\NotificationService;
 use Modules\Orders\Http\Requests\OrderStoreRequest;
 use Modules\Orders\Http\Requests\OrderUpdateRequest;
 use Modules\Orders\Models\Order;
+use Modules\Payment\Services\OrderWalletSettlement;
 use Modules\Payment\Services\PaymentCompletionService;
 use Modules\Payment\Services\PaymentService;
 use Modules\Products\Models\ProductVariant;
@@ -421,7 +422,12 @@ class OrdersController extends Controller
         $oldStatus = $order->status;
 
         return DB::transaction(function () use ($order, $newStatus, $oldStatus) {
-
+            if ($order->payment_status === 'pending') {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'این سفارش در انتظار پرداخت است و قابل تغییر وضعیت نیست',
+                ], 422);
+            }
             // ================================================================
             // 0) بارگذاری فرزندان
             // ================================================================
@@ -1431,222 +1437,7 @@ class OrdersController extends Controller
 
         return $available;
     }
-    /**
-     * ویرایش سفارش
-     */
-    public function updateOrder(Request $request, Order $order)
-    {
-        // بررسی اینکه سفارش قابل ویرایش باشد
-        if (in_array($order->status, ['completed', 'canceled', 'shipped'])) {
-            return response()->json([
-                'success' => false,
-                'message' => 'سفارش قابل ویرایش نیست'
-            ], 422);
-        }
 
-        $data = $request->validate([
-            'address_id' => 'required|exists:addresses,id',
-            'shipping_id' => 'required|exists:shippings,id',
-            'items' => 'required|array|min:1',
-            'items.*.id' => 'nullable|exists:order_items,id',
-            'items.*.product_id' => 'required|exists:products,id',
-            'items.*.product_variant_id' => 'required|exists:product_variants,id',
-            'items.*.quantity' => 'required|integer|min:1',
-            'items.*.price' => 'required|numeric|min:0',
-            'discount_amount' => 'nullable|numeric|min:0',
-            'reservation_type' => 'nullable|in:three_days,seven_days',
-        ]);
-
-        return DB::transaction(function () use ($data, $order) {
-            $user = $order->user;
-            $oldAddressId = $order->address_id;
-            $oldShippingId = $order->shipping_id;
-
-            // 1. به‌روزرسانی آدرس و روش حمل
-            $order->address_id = $data['address_id'];
-            $order->shipping_id = $data['shipping_id'];
-
-            // 2. محاسبه مجدد هزینه‌ها
-            $subtotal = 0;
-            $itemsData = [];
-
-            // محاسبه ساب‌توتال از آیتم‌های جدید
-            foreach ($data['items'] as $item) {
-                $subtotal += $item['price'] * $item['quantity'];
-                $itemsData[] = $item;
-            }
-
-            // محاسبه هزینه حمل
-            $address = Address::with(['province', 'city'])
-                ->findOrFail($data['address_id']);
-
-            $shippingCost = (new ShippingService)->calculateCost(
-                $data['shipping_id'],
-                $address->province_id,
-                $address->city_id,
-                $subtotal
-            );
-
-            // 3. بررسی موجودی محصولات (برای آیتم‌های جدید یا تغییر یافته)
-            foreach ($data['items'] as $item) {
-                // اگر آیتم جدید است یا تعداد آن تغییر کرده
-                if (!isset($item['id']) || $item['id'] === null) {
-                    $variant = ProductVariant::findOrFail($item['product_variant_id']);
-                    if ($variant->stock < $item['quantity']) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => "موجودی {$variant->product->title} کافی نیست"
-                        ], 422);
-                    }
-                } else {
-                    // بررسی تغییرات تعداد
-                    $oldItem = $order->items()->where('id', $item['id'])->first();
-                    if ($oldItem) {
-                        $quantityDiff = $item['quantity'] - $oldItem->quantity;
-                        if ($quantityDiff > 0) {
-                            $variant = ProductVariant::findOrFail($item['product_variant_id']);
-                            if ($variant->stock < $quantityDiff) {
-                                return response()->json([
-                                    'success' => false,
-                                    'message' => "موجودی {$variant->product->title} کافی نیست"
-                                ], 422);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 4. محاسبه تخفیف
-            $discountAmount = $data['discount_amount'] ?? 0;
-
-            // 5. محاسبه کل نهایی
-            $total = $subtotal - $discountAmount + $shippingCost;
-
-            // 6. بررسی موجودی کیف پول (اگر سفارش قبلاً پرداخت شده)
-            if ($order->payment_status === 'paid') {
-                $walletBalance = $user->wallet?->balance ?? 0;
-                $difference = $total - $order->total;
-
-                if ($difference > 0) {
-                    // اگر مبلغ جدید بیشتر شده، باید مابه‌التفاوت از کیف پول کم شود
-                    if ($walletBalance < $difference) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => 'موجودی کیف پول برای مابه‌التفاوت کافی نیست'
-                        ], 422);
-                    }
-
-                    // کم کردن مابه‌التفاوت از کیف پول
-                    $user->wallet()->decrement('balance', $difference);
-                    $user->wallet->transactions()->create([
-                        'type' => 'debit',
-                        'amount' => $difference,
-                        'description' => "ما به التفاوت ویرایش سفارش #{$order->id}",
-                    ]);
-                } elseif ($difference < 0) {
-                    // اگر مبلغ جدید کمتر شده، مابه‌التفاوت به کیف پول برگردانده شود
-                    $user->wallet()->increment('balance', abs($difference));
-                    $user->wallet->transactions()->create([
-                        'type' => 'credit',
-                        'amount' => abs($difference),
-                        'description' => "بازگشت مابه‌التفاوت ویرایش سفارش #{$order->id}",
-                    ]);
-                }
-            }
-
-            // 7. به‌روزرسانی فیلدهای سفارش
-            $order->subtotal = $subtotal;
-            $order->discount_amount = $discountAmount;
-            $order->shipping_cost = $shippingCost;
-            $order->total = $total;
-
-            // اگر روش حمل تغییر کرده و سفارش رزرو است
-            if ($oldShippingId != $data['shipping_id'] && $order->status === 'reserved') {
-                $order->shipping_cost = $shippingCost;
-            }
-
-            $order->save();
-
-            // 8. به‌روزرسانی آیتم‌ها
-            $existingItemIds = [];
-            $deletedItemIds = [];
-
-            foreach ($data['items'] as $itemData) {
-                if (isset($itemData['id']) && $itemData['id'] !== null) {
-                    // به‌روزرسانی آیتم موجود
-                    $orderItem = $order->items()->where('id', $itemData['id'])->first();
-                    if ($orderItem) {
-                        // برگرداندن موجودی قبلی
-                        $oldVariant = ProductVariant::find($orderItem->product_variant_id);
-                        if ($oldVariant) {
-                            $oldVariant->increment('stock', $orderItem->quantity);
-                            $this->productStockService->sync($oldVariant->product);
-                        }
-
-                        // به‌روزرسانی آیتم
-                        $orderItem->update([
-                            'product_id' => $itemData['product_id'],
-                            'product_variant_id' => $itemData['product_variant_id'],
-                            'quantity' => $itemData['quantity'],
-                            'price' => $itemData['price'],
-                        ]);
-
-                        // کم کردن موجودی جدید
-                        $newVariant = ProductVariant::find($itemData['product_variant_id']);
-                        if ($newVariant) {
-                            $newVariant->decrement('stock', $itemData['quantity']);
-                            $this->productStockService->sync($newVariant->product);
-                        }
-
-                        $existingItemIds[] = $orderItem->id;
-                    }
-                } else {
-                    // ایجاد آیتم جدید
-                    $newItem = $order->items()->create([
-                        'product_id' => $itemData['product_id'],
-                        'product_variant_id' => $itemData['product_variant_id'],
-                        'quantity' => $itemData['quantity'],
-                        'price' => $itemData['price'],
-                    ]);
-
-                    // کم کردن موجودی
-                    $variant = ProductVariant::find($itemData['product_variant_id']);
-                    if ($variant) {
-                        $variant->decrement('stock', $itemData['quantity']);
-                        $this->productStockService->sync($variant->product);
-                    }
-
-                    $existingItemIds[] = $newItem->id;
-                }
-            }
-
-            // 9. حذف آیتم‌هایی که در درخواست نیستند
-            $itemsToDelete = $order->items()->whereNotIn('id', $existingItemIds)->get();
-            foreach ($itemsToDelete as $itemToDelete) {
-                // برگرداندن موجودی
-                $variant = ProductVariant::find($itemToDelete->product_variant_id);
-                if ($variant) {
-                    $variant->increment('stock', $itemToDelete->quantity);
-                    $this->productStockService->sync($variant->product);
-                }
-                $itemToDelete->delete();
-            }
-
-            // 10. ارسال نوتیفیکیشن
-            $this->notifications->create(
-                "ویرایش سفارش",
-                "سفارش #{$order->id} توسط ادمین ویرایش شد",
-                "notification_order",
-                ['order' => $order->id]
-            );
-
-            return response()->json([
-                'success' => true,
-                'message' => 'سفارش با موفقیت ویرایش شد',
-                'data' => $order->load(['items.product', 'items.variant', 'address', 'shipping'])
-            ]);
-        });
-    }
 
     /**
      * محاسبه هزینه حمل برای ویرایش سفارش
@@ -1726,6 +1517,7 @@ class OrdersController extends Controller
         return DB::transaction(function () use ($request, $order) {
             $newAddress = Address::with(['province', 'city'])->findOrFail($request->address_id);
             $oldAddressId = $order->address_id;
+            $oldTotal = $order->total;
 
             // به‌روزرسانی آدرس
             $order->address_id = $request->address_id;
@@ -1750,34 +1542,8 @@ class OrdersController extends Controller
             $order->save();
 
             // مدیریت مابه‌التفاوت کیف پول (اگر سفارش پرداخت شده باشد)
-            if ($order->payment_status === 'paid' && $shippingDiff != 0) {
-                $user = $order->user;
-                $walletBalance = $user->wallet?->balance ?? 0;
+            app(OrderWalletSettlement::class)->settle($order, $oldTotal);
 
-                if ($shippingDiff > 0) {
-                    // افزایش هزینه - باید از کیف پول کم شود
-                    if ($walletBalance < $shippingDiff) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => 'موجودی کیف پول برای مابه‌التفاوت کافی نیست'
-                        ], 422);
-                    }
-                    $user->wallet()->decrement('balance', $shippingDiff);
-                    $user->wallet->transactions()->create([
-                        'type' => 'debit',
-                        'amount' => $shippingDiff,
-                        'description' => "ما به التفاوت تغییر آدرس سفارش #{$order->id}",
-                    ]);
-                } else {
-                    // کاهش هزینه - به کیف پول اضافه شود
-                    $user->wallet()->increment('balance', abs($shippingDiff));
-                    $user->wallet->transactions()->create([
-                        'type' => 'credit',
-                        'amount' => abs($shippingDiff),
-                        'description' => "بازگشت مابه‌التفاوت تغییر آدرس سفارش #{$order->id}",
-                    ]);
-                }
-            }
 
             // ارسال نوتیفیکیشن
             $this->notifications->create(
@@ -1845,6 +1611,7 @@ class OrdersController extends Controller
         return DB::transaction(function () use ($request, $order) {
             $newShipping = Shipping::findOrFail($request->shipping_id);
             $address = $order->address;
+            $oldTotal = $order->total;
 
             // محاسبه هزینه حمل جدید
             $shippingService = new ShippingService();
@@ -1864,32 +1631,8 @@ class OrdersController extends Controller
             $order->save();
 
             // مدیریت مابه‌التفاوت کیف پول
-            if ($order->payment_status === 'paid' && $shippingDiff != 0) {
-                $user = $order->user;
-                $walletBalance = $user->wallet?->balance ?? 0;
+            app(OrderWalletSettlement::class)->settle($order, $oldTotal);
 
-                if ($shippingDiff > 0) {
-                    if ($walletBalance < $shippingDiff) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => 'موجودی کیف پول برای مابه‌التفاوت کافی نیست'
-                        ], 422);
-                    }
-                    $user->wallet()->decrement('balance', $shippingDiff);
-                    $user->wallet->transactions()->create([
-                        'type' => 'debit',
-                        'amount' => $shippingDiff,
-                        'description' => "ما به التفاوت تغییر روش حمل سفارش #{$order->id}",
-                    ]);
-                } else {
-                    $user->wallet()->increment('balance', abs($shippingDiff));
-                    $user->wallet->transactions()->create([
-                        'type' => 'credit',
-                        'amount' => abs($shippingDiff),
-                        'description' => "بازگشت مابه‌التفاوت تغییر روش حمل سفارش #{$order->id}",
-                    ]);
-                }
-            }
 
             $this->notifications->create(
                 "تغییر روش حمل",
@@ -1975,6 +1718,8 @@ class OrdersController extends Controller
         ]);
 
         return DB::transaction(function () use ($request, $order) {
+            $oldTotal = (int) $order->total;
+
             // بررسی موجودی
             $variant = ProductVariant::findOrFail($request->product_variant_id);
             if ($variant->stock < $request->quantity) {
@@ -1998,6 +1743,7 @@ class OrdersController extends Controller
 
             // محاسبه مجدد سفارش
             $this->recalculateOrderTotal($order);
+            app(OrderWalletSettlement::class)->settle($order, $oldTotal);
 
             return response()->json([
                 'success' => true,
@@ -2018,6 +1764,7 @@ class OrdersController extends Controller
 
         return DB::transaction(function () use ($order, $itemId) {
             $item = $order->items()->findOrFail($itemId);
+            $oldTotal = (int) $order->total;
 
             // برگرداندن موجودی
             $variant = ProductVariant::find($item->product_variant_id);
@@ -2030,6 +1777,7 @@ class OrdersController extends Controller
 
             // محاسبه مجدد سفارش
             $this->recalculateOrderTotal($order);
+            app(OrderWalletSettlement::class)->settle($order, $oldTotal);
 
             return response()->json([
                 'success' => true,
@@ -2058,6 +1806,7 @@ class OrdersController extends Controller
 
         return DB::transaction(function () use ($request, $order, $itemId) {
             $item = $order->items()->findOrFail($itemId);
+            $oldTotal = (int) $order->total;
 
             // بررسی تغییر تعداد
             $quantityDiff = $request->quantity - $item->quantity;
@@ -2089,6 +1838,7 @@ class OrdersController extends Controller
 
             // محاسبه مجدد سفارش
             $this->recalculateOrderTotal($order);
+            app(OrderWalletSettlement::class)->settle($order, $oldTotal);
 
             return response()->json([
                 'success' => true,
@@ -2103,6 +1853,8 @@ class OrdersController extends Controller
      */
     private function recalculateOrderTotal($order)
     {
+        $order->load('items');
+
         $subtotal = $order->items->sum(function ($item) {
             return $item->price * $item->quantity;
         });

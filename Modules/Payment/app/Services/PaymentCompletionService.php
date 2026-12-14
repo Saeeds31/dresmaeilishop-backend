@@ -17,6 +17,7 @@ class PaymentCompletionService
         protected WalletService $walletService,
         protected NotificationService $notificationService,
         protected SmsService $smsService,
+        protected PaymentFailureService $failureService,
     ) {}
 
     public function complete(
@@ -43,11 +44,11 @@ class PaymentCompletionService
                 ]);
 
                 if ($transaction->payable instanceof Order) {
-
-                    $transaction->payable->update([
-                        'payment_status' => 'failed',
-                        'status' => 'failed',
-                    ]);
+                    $this->failureService->failOrder(
+                        order: $transaction->payable,
+                        gatewayTransaction: $transaction,
+                        reason: $verify['message'] ?? 'Payment failed.',
+                    );
                 }
 
                 return;
@@ -130,10 +131,16 @@ class PaymentCompletionService
                 "Order #{$order->id} SMS failed: " . $e->getMessage()
             );
         }
-        // $this->smsService->sendToAdmins(
-        //     'customer-order-admin',
-        //     $order->id
-        // );
+        try {
+            $this->smsService->sendToAdmins(
+                'customer-order-admin',
+                $order->id
+            );
+        } catch (\Throwable $e) {
+            Log::channel('payment')->error(
+                "Order #{$order->id} SMS Admin failed: " . $e->getMessage()
+            );
+        }
     }
 
     private function completeWallet(
