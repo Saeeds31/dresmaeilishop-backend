@@ -37,6 +37,7 @@ class Order extends Model
         'status',
         'reservation_type',
         'reserved_until',
+        'shipping_tracking_code',
         'parent_order_id',
         'source',
         'external_order_id'

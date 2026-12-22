@@ -2091,4 +2091,38 @@ class OrdersController extends Controller
             default    => false,
         };
     }
+    public function setShippingTracking(Request $request, Order $order)
+    {
+
+        $request->validate([
+            'shipping_tracking_code' => 'required|string|max:255',
+        ]);
+
+        $order->shipping_tracking_code = $request->shipping_tracking_code;
+        $order->save();
+
+        // ارسال پیامک به مشتری
+        try {
+            if ($order->user && $order->user->mobile) {
+                $this->smsService->sendToKavenegar(
+                    'trackingcode',
+                    $order->user->mobile,
+                    $order->shipping_tracking_code,
+                    [
+                        'token20' => $order->user->getDisplayName(
+                            $order->address?->receiver_name
+                        ),
+                    ]
+                );
+            }
+        } catch (\Throwable $e) {
+            Log::error('SMS tracking failed: ' . $e->getMessage());
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => 'کد رهگیری با موفقیت ثبت شد.',
+            'data' => $order,
+        ]);
+    }
 }
