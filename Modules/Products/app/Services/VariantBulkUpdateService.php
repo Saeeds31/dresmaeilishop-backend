@@ -4,6 +4,7 @@ namespace Modules\Products\Services;
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Modules\Products\Models\Product;
 use Modules\Products\Models\ProductVariant;
 
 class VariantBulkUpdateService
@@ -12,13 +13,6 @@ class VariantBulkUpdateService
         protected ProductStockService $stockService,
     ) {}
 
-    /**
-     * آپدیت گروهی واریانت‌ها بر اساس ردیف‌های اعتبارسنجی‌شده
-     *
-     * @param array $rows خروجی VariantsImport::$rows
-     * @param int   $adminId
-     * @return array گزارش
-     */
     public function bulkUpdate(array $rows, int $adminId): array
     {
         if (empty($rows)) {
@@ -27,20 +21,17 @@ class VariantBulkUpdateService
 
         $variantIds = array_column($rows, 'variant_id');
 
-        // بررسی وجود همه‌ی واریانت‌ها قبل از هر کاری
         $existingIds = ProductVariant::whereIn('id', $variantIds)
             ->pluck('id')
             ->all();
 
         $missingIds = array_values(array_diff($variantIds, $existingIds));
         if (!empty($missingIds)) {
-            // این حالت نباید اتفاق بیفته چون توی Importer چک کردیم، ولی برای امنیت
             throw new \RuntimeException(
                 'واریانت‌های زیر یافت نشدند: ' . implode(', ', $missingIds)
             );
         }
 
-        // گرفتن product_id برای هر واریانت (برای sync)
         $variantToProduct = ProductVariant::whereIn('id', $variantIds)
             ->pluck('product_id', 'id')
             ->all();
@@ -48,9 +39,16 @@ class VariantBulkUpdateService
         $updatedCount = 0;
         $skippedCount = 0;
         $affectedProductIds = [];
+        $singleVariantProductIds = []; // محصولاتی که بعد از آپدیت، تک‌تنوع هستند
 
         DB::transaction(function () use (
-            $rows, $variantToProduct, &$updatedCount, &$skippedCount, &$affectedProductIds,$adminId
+            $rows,
+            $variantToProduct,
+            &$updatedCount,
+            &$skippedCount,
+            &$affectedProductIds,
+            &$singleVariantProductIds,
+            $adminId
         ) {
             foreach ($rows as $row) {
                 $variant = ProductVariant::lockForUpdate()->find($row['variant_id']);
@@ -64,6 +62,9 @@ class VariantBulkUpdateService
                     'stock' => $variant->stock,
                     'price' => $variant->price,
                     'in_store_price' => $variant->in_store_price,
+                    'discount_value' => $variant->discount_value,
+                    'discount_type' => $variant->discount_type,
+                    'discount_end_at' => $variant->discount_end_at,
                 ];
 
                 if ((int) $variant->stock !== $row['stock']) {
@@ -79,6 +80,39 @@ class VariantBulkUpdateService
                     $changed = true;
                 }
 
+                // --- منطق تخفیف ---
+                if (!empty($row['discount_touched'])) {
+                    if (!empty($row['discount_clear'])) {
+                        if (
+                            $variant->discount_value !== null
+                            || $variant->discount_type !== null
+                            || $variant->discount_end_at !== null
+                        ) {
+                            $variant->discount_value = null;
+                            $variant->discount_type = null;
+                            $variant->discount_end_at = null;
+                            $changed = true;
+                        }
+                    } else {
+                        if ((int) ($variant->discount_value ?? -1) !== (int) $row['discount_value']) {
+                            $variant->discount_value = $row['discount_value'];
+                            $changed = true;
+                        }
+                        if ((string) ($variant->discount_type ?? '') !== (string) ($row['discount_type'] ?? '')) {
+                            $variant->discount_type = $row['discount_type'];
+                            $changed = true;
+                        }
+
+                        $currentEnd = $variant->discount_end_at
+                            ? \Carbon\Carbon::parse($variant->discount_end_at)->format('Y-m-d H:i:s')
+                            : null;
+                        if ($currentEnd !== ($row['discount_end_at'] ?? null)) {
+                            $variant->discount_end_at = $row['discount_end_at'] ?? null;
+                            $changed = true;
+                        }
+                    }
+                }
+
                 if (!$changed) {
                     $skippedCount++;
                     continue;
@@ -88,7 +122,6 @@ class VariantBulkUpdateService
                 $updatedCount++;
                 $affectedProductIds[$variant->product_id] = true;
 
-                // لاگ جدا
                 Log::channel('excel_import')->info('variant updated', [
                     'admin_id' => $adminId,
                     'variant_id' => $variant->id,
@@ -98,17 +131,67 @@ class VariantBulkUpdateService
                         'stock' => $variant->stock,
                         'price' => $variant->price,
                         'in_store_price' => $variant->in_store_price,
+                        'discount_value' => $variant->discount_value,
+                        'discount_type' => $variant->discount_type,
+                        'discount_end_at' => $variant->discount_end_at,
                     ],
                 ]);
             }
+
+            // --- تشخیص محصولات تک‌تنوع در بین محصولات تأثیرگرفته ---
+            if (!empty($affectedProductIds)) {
+                $productIds = array_keys($affectedProductIds);
+
+                // تعداد تنوع‌های هر محصول در یک کوئری
+                $variantCounts = ProductVariant::whereIn('product_id', $productIds)
+                    ->selectRaw('product_id, COUNT(*) as cnt')
+                    ->groupBy('product_id')
+                    ->pluck('cnt', 'product_id')
+                    ->all();
+
+                foreach ($productIds as $pid) {
+                    if (($variantCounts[$pid] ?? 0) === 1) {
+                        $singleVariantProductIds[$pid] = true;
+                    }
+                }
+
+                // --- کپی مقادیر از تنوع به محصول برای محصولات تک‌تنوع ---
+                if (!empty($singleVariantProductIds)) {
+                    // تنوع همان محصولات را بگیر (همان یک تنوع)
+                    $singleVariants = ProductVariant::whereIn('product_id', array_keys($singleVariantProductIds))
+                        ->lockForUpdate()
+                        ->get()
+                        ->keyBy('product_id');
+
+                    $products = Product::whereIn('id', array_keys($singleVariantProductIds))
+                        ->lockForUpdate()
+                        ->get()
+                        ->keyBy('id');
+
+                    foreach ($singleVariants as $productId => $variant) {
+                        $product = $products->get($productId);
+                        if (!$product) {
+                            continue;
+                        }
+
+                        $product->price           = $variant->price;
+                        $product->stock           = $variant->stock;
+                        $product->in_store_price  = $variant->in_store_price;
+                        $product->discount_value  = $variant->discount_value;
+                        $product->discount_type   = $variant->discount_type;
+                        $product->discount_end_at = $variant->discount_end_at;
+                        // discount_start_at دست‌نخورده می‌ماند (در اکسل نیست)
+                        $product->save();
+                    }
+                }
+            }
         });
 
-        // بعد از commit، sync محصولات رو انجام میدیم
-        // (بیرون از transaction چون sync خودش transaction داره)
+        // بعد از commit، sync محصولات (فقط stock/status) مثل قبل
         $syncedCount = 0;
         foreach (array_keys($affectedProductIds) as $productId) {
             try {
-                $product = \Modules\Products\Models\Product::find($productId);
+                $product = Product::find($productId);
                 if ($product) {
                     $this->stockService->sync($product);
                     $syncedCount++;

@@ -31,13 +31,8 @@ class VariantsExport implements
         $this->categoryIds = $categoryIds;
     }
 
-    /**
-     * کوئری با eager loading و فیلتر دسته‌بندی
-     * محدود به 100 محصول (نه 100 واریانت)
-     */
     public function query()
     {
-        // اول 100 محصول رو انتخاب می‌کنیم (با فیلتر دسته‌بندی)
         $productIdsQuery = Product::query()
             ->select('id')
             ->when(!empty($this->categoryIds), function ($q) {
@@ -45,7 +40,7 @@ class VariantsExport implements
                     $c->whereIn('categories.id', $this->categoryIds);
                 });
             })
-            ->limit(100)
+            ->limit(1000)
             ->pluck('id');
 
         return ProductVariant::query()
@@ -55,27 +50,23 @@ class VariantsExport implements
             ->orderBy('id');
     }
 
-    /**
-     * هدر ستون‌ها — ترتیب مهم‌ه، Import همینه رو انتظار داره
-     */
     public function headings(): array
     {
         return [
-            'variant_id',      // A - قفل
-            'product_title',   // B - قفل
-            'attributes',      // C - قفل
-            'stock',           // D - قابل ویرایش
-            'price',           // E - قابل ویرایش
-            'in_store_price',  // F - قابل ویرایش
+            'variant_id',       // A - قفل
+            'product_title',    // B - قفل
+            'attributes',       // C - قفل
+            'stock',            // D - قابل ویرایش
+            'price',            // E - قابل ویرایش
+            'in_store_price',   // F - قابل ویرایش
+            'discount_value',   // G - قابل ویرایش
+            'discount_type',    // H - قابل ویرایش (percent | fixed)
+            'discount_end_at',  // I - قابل ویرایش (تاریخ شمسی)
         ];
     }
 
-    /**
-     * مپ هر واریانت به یک ردیف
-     */
     public function map($variant): array
     {
-        // ساخت متن ویژگی‌ها: "رنگ: قرمز | سایز: L"
         $attributes = $variant->values
             ->map(fn($v) => "{$v->attribute->name}: {$v->value}")
             ->join(' | ');
@@ -87,36 +78,35 @@ class VariantsExport implements
             (int) $variant->stock,
             (int) $variant->price,
             $variant->in_store_price !== null ? (int) $variant->in_store_price : null,
+            $variant->discount_value !== null ? (int) $variant->discount_value : null,
+            $variant->discount_type ?? null,
+            $variant->discount_end_at
+                ? \Morilog\Jalali\Jalalian::fromCarbon(
+                    \Carbon\Carbon::parse($variant->discount_end_at)
+                )->format('Y/m/d')
+                : null,
         ];
     }
 
-    /**
-     * فرمت ستون‌ها — اعداد به صورت integer نمایش داده بشن
-     */
     public function columnFormats(): array
     {
         return [
             'D' => NumberFormat::FORMAT_NUMBER,
             'E' => NumberFormat::FORMAT_NUMBER,
             'F' => NumberFormat::FORMAT_NUMBER,
+            'G' => NumberFormat::FORMAT_NUMBER,
         ];
     }
 
-    /**
-     * قفل کردن ستون‌های A, B, C برای جلوگیری از ویرایش تصادفی
-     */
     public function registerEvents(): array
     {
         return [
             AfterSheet::class => function (AfterSheet $event) {
                 $sheet = $event->sheet->getDelegate();
 
-                // محافظت از شیت (ستون‌های A/B/C قابل ویرایش نیستن)
                 $sheet->getProtection()->setSheet(true);
                 $sheet->getProtection()->setPassword('no-edit-please');
 
-                // برای هر سلول، locked رو تنظیم می‌کنیم
-                // پیش‌فرض همه قفل هستن، فقط D/E/F رو باز می‌کنیم
                 $highestRow = $sheet->getHighestRow();
                 for ($row = 2; $row <= $highestRow; $row++) {
                     foreach (['A', 'B', 'C'] as $col) {
@@ -124,23 +114,32 @@ class VariantsExport implements
                             ->getProtection()
                             ->setLocked(Protection::PROTECTION_PROTECTED);
                     }
-                    foreach (['D', 'E', 'F'] as $col) {
+                    foreach (['D', 'E', 'F', 'G', 'H', 'I'] as $col) {
                         $sheet->getStyle("{$col}{$row}")
                             ->getProtection()
                             ->setLocked(Protection::PROTECTION_UNPROTECTED);
                     }
                 }
 
-                // استایل هدر
-                $sheet->getStyle('A1:F1')->getFont()->setBold(true);
-                $sheet->getStyle('A1:F1')->getFill()
+                $sheet->getStyle('A1:I1')->getFont()->setBold(true);
+                $sheet->getStyle('A1:I1')->getFill()
                     ->setFillType(\PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID)
                     ->getStartColor()->setRGB('D9E1F2');
 
-                // رنگ‌بندی ستون‌های قابل ویرایش (زرد کم‌رنگ)
-                $sheet->getStyle("D2:F{$highestRow}")->getFill()
+                $sheet->getStyle("D2:I{$highestRow}")->getFill()
                     ->setFillType(\PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID)
                     ->getStartColor()->setRGB('FFF9C4');
+
+                // Data validation برای ستون H (نوع تخفیف)
+                for ($row = 2; $row <= $highestRow; $row++) {
+                    $validation = $sheet->getCell("H{$row}")->getDataValidation();
+                    $validation->setType(\PhpOffice\PhpSpreadsheet\Cell\DataValidation::TYPE_LIST);
+                    $validation->setErrorStyle(\PhpOffice\PhpSpreadsheet\Cell\DataValidation::STYLE_INFORMATION);
+                    $validation->setAllowBlank(true);
+                    $validation->setShowDropDown(true);
+                    $validation->setFormula1('"percent,fixed"');
+                    $validation->setError('فقط مقادیر percent یا fixed مجاز است');
+                }
             },
         ];
     }
